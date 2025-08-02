@@ -1,0 +1,429 @@
+package com.surendramaran.yolov8tflite
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.PorterDuff
+import android.media.Image
+import android.os.Bundle
+import android.util.Log
+import android.util.Size
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.surendramaran.yolov8tflite.Constants.LABELS_PATH
+import com.surendramaran.yolov8tflite.Constants.MODEL_PATH
+import yolov8tflite.R
+import yolov8tflite.databinding.ActivityMainBinding
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import android.speech.tts.TextToSpeech
+import android.speech.tts.TextToSpeech.OnInitListener
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import androidx.camera.core.ImageProxy
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+class MainActivity : AppCompatActivity(), Detector.DetectorListener {
+    private lateinit var binding: ActivityMainBinding
+    private val isFrontCamera = false
+
+    private val DEPTH_MODEL_PATH = "depth_model.tflite"
+
+    private var preview: Preview? = null
+    private var imageAnalyzer: ImageAnalysis? = null
+    private var camera: Camera? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var detector: Detector? = null
+    private var depthEstimator: DepthEstimator? = null
+    private var lastSpokenGuidance: String? = null
+
+    private lateinit var cameraExecutor: ExecutorService
+    private lateinit var detectionExecutor: ExecutorService
+    private lateinit var depthExecutor: ExecutorService
+    private lateinit var tts: TextToSpeech
+
+    private var bitmapBuffer: Bitmap? = null
+    private var depthMap: Array<FloatArray>? = null
+
+    private var frameStep = 0;
+    private val TOTAL_PIPELINE_STEPS = 3;
+
+    // Data class for region analysis
+    private data class RegionAnalysis(
+        val leftOccupied: Boolean,
+        val centerOccupied: Boolean,
+        val rightOccupied: Boolean,
+        val aboveOccupied: Boolean,
+        val belowOccupied: Boolean
+    )
+    private fun getDistanceDescription(meters: Float): String {
+        return when {
+            meters >= 2.5f -> "more than 2 meters ahead"
+            meters <= 2.0f -> "${meters.toInt()} meters ahead"
+            else -> "about 2 meters ahead"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        detectionExecutor = Executors.newSingleThreadExecutor()
+        depthExecutor = Executors.newSingleThreadExecutor()
+
+        cameraExecutor.execute {
+            // Initialize TTS
+            tts = TextToSpeech(this, OnInitListener { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts.language = Locale.US // Set the language for TTS
+                }
+            })
+
+            detector = Detector(baseContext, MODEL_PATH, LABELS_PATH, this) {
+                toast(it)
+            }
+
+            depthEstimator = DepthEstimator(baseContext, DEPTH_MODEL_PATH)
+        }
+
+        if (allPermissionsGranted()) {
+            startCamera()
+        } else {
+            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+        }
+    }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            cameraProvider = cameraProviderFuture.get()
+            bindCameraUseCases()
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun bindCameraUseCases() {
+        val cameraProvider = cameraProvider ?: throw IllegalStateException("Camera initialization failed.")
+
+        val metrics = DisplayMetrics().also { binding.viewFinder.display.getRealMetrics(it) }
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+
+        if (bitmapBuffer == null || bitmapBuffer?.width != width || bitmapBuffer?.height != height) {
+            bitmapBuffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        }
+
+        val rotation = binding.viewFinder.display.rotation
+
+        val cameraSelector = CameraSelector
+            .Builder()
+            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+            .build()
+
+        val screenWidth = binding.viewFinder.width
+        val screenHeight = binding.viewFinder.height
+
+        preview = Preview.Builder()
+            .setTargetResolution(Size(width, height))
+//            .setTargetResolution(analysisSize)  // Based on the throttle
+            .setTargetRotation(rotation)
+            .build()
+
+        imageAnalyzer = ImageAnalysis.Builder()
+            .setTargetResolution(Size(screenWidth, screenHeight))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setTargetRotation(binding.viewFinder.display.rotation)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .build()
+
+        imageAnalyzer?.setAnalyzer(cameraExecutor) { imageProxy ->
+            // 1) Ensure buffer is initialized and matches frame size
+            if (bitmapBuffer == null ||
+                bitmapBuffer!!.width  != imageProxy.width ||
+                bitmapBuffer!!.height != imageProxy.height) {
+                bitmapBuffer = Bitmap.createBitmap(
+                    imageProxy.width,
+                    imageProxy.height,
+                    Bitmap.Config.ARGB_8888
+                )
+            }
+
+            val bmp = bitmapBuffer!!
+//            if (bmp.width  != imageProxy.width ||
+//                bmp.height != imageProxy.height) {
+//                // Re-create if resolution changed
+//                bitmapBuffer = Bitmap.createBitmap(
+//                    imageProxy.width,
+//                    imageProxy.height,
+//                    Bitmap.Config.ARGB_8888
+//                )
+//            }
+
+            // 2) Copy raw camera bytes into the reused bitmap
+            imageProxy.planes[0].buffer.rewind()  // reset position
+            bmp.copyPixelsFromBuffer(imageProxy.planes[0].buffer)
+
+            // 3) Rotate/mirror into a new Bitmap only if needed by your model
+            val matrix = Matrix().apply {
+                postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+                if (isFrontCamera) postScale(-1f, 1f, bmp.width / 2f, bmp.height / 2f)
+            }
+            val rotatedBitmap = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+
+            // 4) Close and dispatch
+            imageProxy.close()
+
+            // detector?.detect(rotatedBitmap, screenWidth, screenHeight)
+            detectionExecutor.execute {
+                detector?.detect(rotatedBitmap, screenWidth, screenHeight)
+            }
+
+            depthExecutor.execute {
+                val depthResult = depthEstimator?.estimateDepth(rotatedBitmap)
+                runOnUiThread {
+                    depthResult?.let { result ->
+                        result.depthBitmap?.let { bitmap ->
+                            binding.depthView.setImageBitmap(bitmap)
+                            binding.overlay.setDepthMap(result.rawDepthArray)
+                            depthMap = result.rawDepthArray
+                        }
+                    }
+                }
+            }
+        }
+
+        cameraProvider.unbindAll()
+
+        try {
+            camera = cameraProvider.bindToLifecycle(
+                this,
+                cameraSelector,
+                preview,
+                imageAnalyzer
+            )
+
+            preview?.surfaceProvider = binding.viewFinder.surfaceProvider
+        } catch (exc: Exception) {
+            Log.e(TAG, "Use case binding failed", exc)
+        }
+    }
+
+    private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
+        ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (it[Manifest.permission.CAMERA] == true) {
+            startCamera()
+        }
+    }
+
+    private fun speakGuidance(guidance: String) {
+        if (tts.isSpeaking) {
+            tts.stop()
+        }
+        tts.speak(guidance, TextToSpeech.QUEUE_FLUSH, null, null)
+    }
+
+    private fun toast(message: String) {
+        runOnUiThread {
+            Toast.makeText(baseContext, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        tts.shutdown()
+        detector?.close()
+        cameraExecutor.shutdown()
+        detectionExecutor.shutdown()
+        depthExecutor.shutdown()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (allPermissionsGranted()) {
+            startCamera()
+        } else {
+            requestPermissionLauncher.launch(REQUIRED_PERMISSIONS)
+        }
+    }
+
+    companion object {
+        private const val TAG = "Camera"
+        private const val REQUEST_CODE_PERMISSIONS = 10
+        private val REQUIRED_PERMISSIONS = mutableListOf(
+            Manifest.permission.CAMERA
+        ).toTypedArray()
+    }
+
+    override fun onEmptyDetect() {
+        runOnUiThread {
+            binding.overlay.clear()
+            if (lastSpokenGuidance != "Path clear, move forward") {
+                lastSpokenGuidance = "Path clear, move forward"
+                speakGuidance(lastSpokenGuidance!!)
+            }
+        }
+    }
+
+    override fun onDetect(boundingBoxes: List<BoundingBox>, inferenceTime: Long) {
+        runOnUiThread {
+            binding.inferenceTime.text = "${inferenceTime}ms"
+            binding.overlay.apply {
+                setResults(boundingBoxes)
+                invalidate()
+            }
+
+            if (boundingBoxes.isNotEmpty()) {
+                // Analyze regions
+                val regionAnalysis = analyzeRegions(boundingBoxes)
+
+                // Generate guidance
+                val guidance = generateNavigationGuidance(
+                    regionAnalysis.leftOccupied,
+                    regionAnalysis.centerOccupied,
+                    regionAnalysis.rightOccupied,
+                    regionAnalysis.aboveOccupied,
+                    regionAnalysis.belowOccupied,
+                    boundingBoxes
+                )
+
+                // Only speak if guidance is different from last spoken
+                if (guidance != lastSpokenGuidance) {
+                    lastSpokenGuidance = guidance
+                    speakGuidance(guidance)
+                }
+            } else {
+                // No objects detected
+                if (lastSpokenGuidance != "Path clear, move forward") {
+                    lastSpokenGuidance = "Path clear, move forward"
+                    speakGuidance(lastSpokenGuidance!!)
+                }
+            }
+        }
+    }
+
+    private fun analyzeRegions(boundingBoxes: List<BoundingBox>): RegionAnalysis {
+        var leftOccupied = false
+        var centerOccupied = false
+        var rightOccupied = false
+        var aboveOccupied = false
+        var belowOccupied = false
+
+        boundingBoxes.forEach { box ->
+            when {
+                box.clsName.endsWith("-left") -> leftOccupied = true
+                box.clsName.endsWith("-center") -> centerOccupied = true
+                box.clsName.endsWith("-right") -> rightOccupied = true
+                box.clsName.endsWith("-above") -> aboveOccupied = true
+                box.clsName.endsWith("-below") -> belowOccupied = true
+            }
+        }
+
+        return RegionAnalysis(leftOccupied, centerOccupied, rightOccupied, aboveOccupied, belowOccupied)
+    }
+
+    private fun generateNavigationGuidance(
+        leftOccupied: Boolean,
+        centerOccupied: Boolean,
+        rightOccupied: Boolean,
+        aboveOccupied: Boolean,
+        belowOccupied: Boolean,
+        boxes: List<BoundingBox>
+    ): String {
+        // Get primary object (highest confidence or largest)
+        val primaryObject = boxes.maxByOrNull { it.cnf * it.w * it.h }
+        val objectName = primaryObject?.clsName?.substringBefore("-") ?: "object"
+
+        // Get distance if available
+        val distance = primaryObject?.let { box ->
+            depthMap?.let { depthArray ->
+                val centerX = ((box.x1 + box.x2) / 2 * (depthArray[0].size - 1)).toInt()
+                val centerY = ((box.y1 + box.y2) / 2 * (depthArray.size - 1)).toInt()
+                if (centerY in depthArray.indices && centerX in depthArray[0].indices) {
+                    val rawDepthValue = depthArray[centerY][centerX]
+                    val scaleFactor = 0.0025f  // Same as in OverlayView
+                    rawDepthValue * scaleFactor
+                } else null
+            }
+        }
+
+        val distanceDescription = distance?.let { getDistanceDescription(it) } ?: "ahead"
+
+        // Priority checks (safety first)
+        when {
+            belowOccupied -> return "$objectName below, stop immediately"
+            aboveOccupied && !(leftOccupied || centerOccupied || rightOccupied) ->
+                return "$objectName above, lower your head"
+        }
+
+        // Modified object avoidance logic with distance
+        return when {
+            // Object on left - move right (and keep moving right if path isn't clear)
+            leftOccupied && !rightOccupied ->
+                if (!centerOccupied) "$objectName left $distanceDescription, move right"
+                else "$objectName left and center $distanceDescription, move further right"
+
+            // Object on right - move left (and keep moving left if path isn't clear)
+            rightOccupied && !leftOccupied ->
+                if (!centerOccupied) "$objectName right $distanceDescription, move left"
+                else "$objectName right and center $distanceDescription, move further left"
+
+            // Object in center - check sides and move to clearest path
+            centerOccupied -> {
+                when {
+                    !leftOccupied && !rightOccupied -> "$objectName center $distanceDescription, move left or right"
+                    !leftOccupied -> "$objectName center $distanceDescription, move left"
+                    !rightOccupied -> "$objectName center $distanceDescription, move right"
+                    else -> "$objectName $distanceDescription blocking path, stop"
+                }
+            }
+
+            // Objects on both sides but center is clear
+            leftOccupied && rightOccupied && !centerOccupied ->
+                "Objects on both sides $distanceDescription, proceed carefully forward"
+
+            // No objects detected
+            !leftOccupied && !centerOccupied && !rightOccupied && !aboveOccupied && !belowOccupied ->
+                "Path clear, move forward"
+
+            // Default case when no specific guidance applies
+            else -> {
+                // Suggest moving to the most open side
+                val openSide = when {
+                    !leftOccupied && !rightOccupied -> "forward"
+                    !leftOccupied -> "left"
+                    !rightOccupied -> "right"
+                    else -> "carefully forward"
+                }
+                "Path clear, move $openSide"
+            }
+        }
+    }
+}
+
