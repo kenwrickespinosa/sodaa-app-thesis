@@ -31,7 +31,9 @@ import java.util.concurrent.Executors
 import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeech.OnInitListener
 import android.util.DisplayMetrics
+import android.view.View
 import android.view.WindowManager
+import android.view.animation.AlphaAnimation
 import androidx.camera.core.ImageProxy
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,11 @@ import java.util.Locale
 class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     private lateinit var binding: ActivityMainBinding
     private val isFrontCamera = false
+
+    private var ttsReady = false
+    private var detectorReady = false
+    private var depthReady = false
+    private var cameraReady = false
 
     private val DEPTH_MODEL_PATH = "depth_model.tflite"
 
@@ -67,7 +74,9 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     private var depthMap: Array<FloatArray>? = null
 
     private var frameStep = 0;
-    private val TOTAL_PIPELINE_STEPS = 3;
+    private val totalPipelineSteps = 3;
+
+    private lateinit var loadingOverlay: View
 
     // Data class for region analysis
     private data class RegionAnalysis(
@@ -87,8 +96,11 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        loadingOverlay = binding.loadingOverlay
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         detectionExecutor = Executors.newSingleThreadExecutor()
@@ -99,14 +111,20 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             tts = TextToSpeech(this, OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     tts.language = Locale.US // Set the language for TTS
+                    ttsReady = true
+                    checkAllReady()
                 }
             })
 
             detector = Detector(baseContext, MODEL_PATH, LABELS_PATH, this) {
                 toast(it)
             }
+            detectorReady = true
+            checkAllReady()
 
             depthEstimator = DepthEstimator(baseContext, DEPTH_MODEL_PATH)
+            depthReady = true
+            checkAllReady()
         }
 
         if (allPermissionsGranted()) {
@@ -192,26 +210,55 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             }
             val rotatedBitmap = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
 
-            // 4) Close and dispatch
-            imageProxy.close()
-
             // detector?.detect(rotatedBitmap, screenWidth, screenHeight)
-            detectionExecutor.execute {
-                detector?.detect(rotatedBitmap, screenWidth, screenHeight)
-            }
+//            detectionExecutor.execute {
+//                detector?.detect(rotatedBitmap, screenWidth, screenHeight)
+//            }
+//
+//            depthExecutor.execute {
+//                val depthResult = depthEstimator?.estimateDepth(rotatedBitmap)
+//                runOnUiThread {
+//                    depthResult?.let { result ->
+//                        result.depthBitmap?.let { bitmap ->
+//                            binding.depthView.setImageBitmap(bitmap)
+//                            binding.overlay.setDepthMap(result.rawDepthArray)
+//                            depthMap = result.rawDepthArray
+//                        }
+//                    }
+//                }
+//            }
 
-            depthExecutor.execute {
-                val depthResult = depthEstimator?.estimateDepth(rotatedBitmap)
-                runOnUiThread {
-                    depthResult?.let { result ->
-                        result.depthBitmap?.let { bitmap ->
-                            binding.depthView.setImageBitmap(bitmap)
-                            binding.overlay.setDepthMap(result.rawDepthArray)
-                            depthMap = result.rawDepthArray
+            // Implementing a pipeline
+            when (frameStep % totalPipelineSteps) {
+                0 -> {
+                    detectionExecutor.execute {
+                        detector?.detect(rotatedBitmap, screenWidth, screenHeight);
+                    }
+                }
+                1 -> {
+                    depthExecutor.execute {
+                        val depthResult = depthEstimator?.estimateDepth(rotatedBitmap)
+                        runOnUiThread {
+                            depthResult?.let { result ->
+                                result.depthBitmap?.let { bitmap ->
+                                    binding.depthView.setImageBitmap(bitmap)
+                                    binding.overlay.setDepthMap(result.rawDepthArray)
+                                    depthMap = result.rawDepthArray
+                                }
+                            }
+                        }
+                    }
+                }
+                2 -> {
+                    runOnUiThread {
+                        lastSpokenGuidance?.let { guidance ->
+                            speakGuidance(guidance)
                         }
                     }
                 }
             }
+            frameStep++
+            imageProxy.close()
         }
 
         cameraProvider.unbindAll()
@@ -225,6 +272,8 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             )
 
             preview?.surfaceProvider = binding.viewFinder.surfaceProvider
+            cameraReady = true
+            checkAllReady()
         } catch (exc: Exception) {
             Log.e(TAG, "Use case binding failed", exc)
         }
@@ -422,6 +471,19 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                     else -> "carefully forward"
                 }
                 "Path clear, move $openSide"
+            }
+        }
+    }
+
+    private fun checkAllReady() {
+        if (ttsReady && detectorReady && depthReady && cameraReady) {
+            runOnUiThread {
+                val fadeOut = AlphaAnimation(1f, 0f).apply {
+                    duration = 500
+                    fillAfter = true
+                }
+                loadingOverlay.startAnimation(fadeOut)
+                loadingOverlay.visibility = View.GONE
             }
         }
     }

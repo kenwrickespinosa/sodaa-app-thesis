@@ -32,6 +32,8 @@ class OverlayView(context: Context?, attrs: AttributeSet?) : View(context, attrs
 
     fun setDepthMap(depth: Array<FloatArray>) {
         this.depthMap = depth
+        // just added for the pipeline - triggers onDraw to redraw with new data
+        invalidate()
     }
 
     private fun initPaints() {
